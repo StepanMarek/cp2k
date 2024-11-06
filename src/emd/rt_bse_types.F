@@ -28,6 +28,11 @@ MODULE rt_bse_types
                            cp_cfm_to_fm, &
                            cp_cfm_to_cfm, &
                            cp_cfm_release
+   USE cp_fm_struct, ONLY: cp_fm_struct_get, &
+                           cp_fm_struct_create, &
+                           cp_fm_struct_release, &
+                           cp_fm_struct_type
+   USE cp_blacs_env, ONLY: cp_blacs_env_type
    USE cp_fm_basic_linalg, ONLY: cp_fm_invert, &
                                  cp_fm_transpose, &
                                  cp_fm_column_scale, &
@@ -241,6 +246,11 @@ MODULE rt_bse_types
       TYPE(cp_cfm_type), DIMENSION(:), POINTER                  :: rho_workspace => NULL()
       ! Many methods use real and imaginary parts separately - prevent unnecessary reallocation
       TYPE(cp_fm_type), DIMENSION(:), POINTER                   :: real_workspace => NULL()
+      ! Gamma matrix for the local sigma determination
+      TYPE(cp_fm_type), POINTER                                 :: gamma_alpha => NULL(), &
+                                                                   gamma_beta => NULL(), &
+                                                                   C_beta => NULL(), &
+                                                                   D_alpha => NULL()
       ! Workspace required for exact matrix exponentiation
       REAL(kind=dp), DIMENSION(:), POINTER                      :: real_eigvals => NULL()
       COMPLEX(kind=dp), DIMENSION(:), POINTER                   :: exp_eigvals => NULL()
@@ -274,6 +284,7 @@ MODULE rt_bse_types
       INTEGER                                                   :: mat_exp_method = 4
       INTEGER                                                   :: unit_nr = -1
       REAL(kind=dp), DIMENSION(:, :, :), POINTER                :: int_3c_array => NULL()
+      REAL(kind=dp), DIMENSION(:, :, :), POINTER                :: int_3c_fm => NULL()
 
    END TYPE rtbse_env_type
 
@@ -692,25 +703,117 @@ CONTAINS
       TYPE(rtbse_env_type)                               :: rtbse_env
       TYPE(qs_environment_type), POINTER                 :: qs_env
       TYPE(post_scf_bandstructure_type), POINTER         :: bs_env
+      INTEGER                                            :: n_atoms, n_ao, n_ao_local, n_RI_local,&
+                                                            j, k, i, mu, alpha, Q, mu_local, alpha_local, Q_local, &
+                                                            mu_fm_local, Q_fm_local
+      INTEGER, DIMENSION(:), POINTER                     :: indices_ao_local, indices_RI_local
+      REAL(kind=dp), DIMENSION(:,:,:), ALLOCATABLE       :: helper_array
+      TYPE(cp_fm_struct_type), POINTER                   :: gamma_struct
+      TYPE(mp_para_env_type), POINTER                    :: para_env
+      TYPE(cp_blacs_env_type), POINTER                   :: blacs_env
+      INTEGER                                            :: mu_start, mu_end, Q_start, Q_end
 
-      CALL get_qs_env(qs_env, bs_env=bs_env)
+      CALL get_qs_env(qs_env, bs_env=bs_env, blacs_env=blacs_env, para_env=para_env)
 
-      ! t_3c_w
-      CALL dbt_create(bs_env%t_RI__AO_AO, rtbse_env%t_3c_w)
-      ! TODO : Provide option/decision whether to store the 3c integrals precomputed
-      CALL compute_3c_integrals(qs_env, bs_env, rtbse_env%t_3c_w)
-      ! t_3c_work_RI_AO__AO
-      CALL dbt_create(bs_env%t_RI_AO__AO, rtbse_env%t_3c_work_RI_AO__AO)
-      ! t_3c_work2_RI_AO__AO
-      CALL dbt_create(bs_env%t_RI_AO__AO, rtbse_env%t_3c_work2_RI_AO__AO)
-      ! t_W
-      ! Populate screened_dbt from gw run
+      ! ! t_3c_w
+      ! CALL dbt_create(bs_env%t_RI__AO_AO, rtbse_env%t_3c_w)
+      ! ! TODO : Provide option/decision whether to store the 3c integrals precomputed
+      ! CALL compute_3c_integrals(qs_env, bs_env, rtbse_env%t_3c_w)
+      ! ! t_3c_work_RI_AO__AO
+      ! CALL dbt_create(bs_env%t_RI_AO__AO, rtbse_env%t_3c_work_RI_AO__AO)
+      ! ! t_3c_work2_RI_AO__AO
+      ! CALL dbt_create(bs_env%t_RI_AO__AO, rtbse_env%t_3c_work2_RI_AO__AO)
+      ! ! t_W
+      ! ! Populate screened_dbt from gw run
       CALL dbcsr_create(rtbse_env%w_dbcsr, name="W", template=bs_env%mat_RI_RI%matrix)
-      CALL dbt_create(rtbse_env%w_dbcsr, rtbse_env%screened_dbt)
-      ! sigma_dbt
-      CALL dbt_create(bs_env%mat_ao_ao%matrix, rtbse_env%sigma_dbt)
-      ! greens_dbt
-      CALL dbt_create(bs_env%mat_ao_ao%matrix, rtbse_env%greens_dbt)
+      ! CALL dbt_create(rtbse_env%w_dbcsr, rtbse_env%screened_dbt)
+      ! ! sigma_dbt
+      ! CALL dbt_create(bs_env%mat_ao_ao%matrix, rtbse_env%sigma_dbt)
+      ! ! greens_dbt
+      ! CALL dbt_create(bs_env%mat_ao_ao%matrix, rtbse_env%greens_dbt)
+
+      ! TODO : Could these be in principle not square? Should not be, they represent operators
+      n_ao = rtbse_env%n_ao
+      NULLIFY (gamma_struct)
+      CALL cp_fm_struct_create(gamma_struct, context=blacs_env, para_env=para_env,&
+                      nrow_global=rtbse_env%n_ao, ncol_global=rtbse_env%n_RI)
+      ! Construct the gamma matrices
+      ALLOCATE (rtbse_env%gamma_alpha)
+      CALL cp_fm_create(rtbse_env%gamma_alpha, matrix_struct=gamma_struct)
+      ALLOCATE (rtbse_env%gamma_beta)
+      CALL cp_fm_create(rtbse_env%gamma_beta, matrix_struct=gamma_struct)
+      ALLOCATE (rtbse_env%C_beta)
+      CALL cp_fm_create(rtbse_env%C_beta, matrix_struct=gamma_struct)
+      ALLOCATE (rtbse_env%D_alpha)
+      CALL cp_fm_create(rtbse_env%D_alpha, matrix_struct=gamma_struct)
+      CALL cp_fm_struct_get(gamma_struct, nrow_local=n_ao_local, ncol_local=n_RI_local,&
+                            row_indices=indices_ao_local, col_indices=indices_RI_local)
+      ! Allocate the arrays for gamma matrices
+      ! TODO : Think about 3c sparsity
+      ALLOCATE (rtbse_env%int_3c_fm(n_ao, n_ao_local, n_RI_local), source=0.0_dp)
+
+      ! Sequentially go over all atoms, which are accessible by looking at the structure of dbcsr mat_ao_ao matrix?
+      CALL dbcsr_get_info(bs_env%mat_ao_ao%matrix, nblkrows_total=n_atoms)
+
+      ! Distributed atoms
+      DO j=1,n_atoms
+         ! If the end of this atom indices is before the start of local indices, cycle
+         IF (bs_env%i_ao_end_from_atom(j) < indices_ao_local(1)) CYCLE
+         ! If the start of this atom is beyond the end of local indices, exit - all local indices covered
+         IF (bs_env%i_ao_start_from_atom(j) > indices_ao_local(n_ao_local)) EXIT
+         ! Distributed RI atoms
+         DO i=1,n_atoms
+            ! Same checks as above, only for RI atoms
+            IF (bs_env%i_RI_end_from_atom(i) < indices_RI_local(1)) CYCLE
+            IF (bs_env%i_RI_start_from_atom(i) > indices_RI_local(n_RI_local)) EXIT
+            ! All ao_indices - necessary from the sigma implementation
+            ! TODO : Can there be an OMP construct?
+            DO k=1,n_atoms
+               ! Get the 3c block
+               ALLOCATE (helper_array(bs_env%i_ao_end_from_atom(j) - bs_env%i_ao_start_from_atom(j) + 1,&
+                        bs_env%i_ao_end_from_atom(k) - bs_env%i_ao_start_from_atom(k) + 1,&
+                        bs_env%i_RI_end_from_atom(i) - bs_env%i_RI_start_from_atom(i) + 1), source=0.0_dp)
+               CALL build_3c_integral_block(helper_array, &
+                                            qs_env, potential_parameter=bs_env%ri_metric, &
+                                            basis_j=bs_env%basis_set_AO, basis_k=bs_env%basis_set_AO, &
+                                            basis_i=bs_env%basis_set_RI, &
+                                            atom_j=j, &
+                                            atom_k=k, &
+                                            atom_i=i)
+               ! Copy carefully, with offsets
+               mu_start = MAX(bs_env%i_ao_start_from_atom(j), indices_ao_local(1))
+               mu_end = MIN(bs_env%i_ao_end_from_atom(j), indices_ao_local(n_ao_local))
+               Q_start = MAX(bs_env%i_RI_start_from_atom(i), indices_RI_local(1))
+               Q_end = MIN(bs_env%i_RI_end_from_atom(i), indices_RI_local(n_RI_local))
+               DO mu=mu_start, mu_end
+                  mu_local = mu - bs_env%i_ao_start_from_atom(j) + 1
+                  mu_fm_local = mu - indices_ao_local(1) + 1
+                  DO Q=Q_start, Q_end
+                     Q_local = Q - bs_env%i_RI_start_from_atom(i) + 1
+                     Q_fm_local = Q - indices_RI_local(1) + 1
+                     DO alpha=bs_env%i_ao_start_from_atom(k), bs_env%i_ao_end_from_atom(k)
+                        alpha_local = alpha - bs_env%i_ao_start_from_atom(k) + 1
+                        rtbse_env%int_3c_fm(alpha, mu_fm_local, Q_fm_local) = helper_array(mu_local, alpha_local, Q_local)
+                     END DO
+                  END DO
+               END DO
+               DEALLOCATE (helper_array)
+            END DO
+         END DO
+      END DO
+
+      ! PRINT *, "ind_RI_local", indices_RI_local, "ind_ao_local", indices_ao_local 
+      ! DO alpha=1,n_ao
+      !    DO mu=1,n_ao_local
+      !       DO Q=1, n_RI_local
+      !          PRINT *, "STORED", alpha, mu+indices_ao_local(1)-1, Q+indices_RI_local(1)-1,&
+      !             int_3c_fm_ld_d(alpha, mu, Q)
+      !       END DO
+      !    END DO
+      ! END DO
+
+      ! Release the structure - it is a counter pointer - completly released once cp_fm_release are called
+      CALL cp_fm_struct_release(gamma_struct)
    END SUBROUTINE
 ! **************************************************************************************************
 !> \brief Releases the workspaces for self-energy determination
@@ -721,13 +824,22 @@ CONTAINS
    SUBROUTINE release_sigma_workspace(rtbse_env)
       TYPE(rtbse_env_type)                               :: rtbse_env
 
-      CALL dbt_destroy(rtbse_env%t_3c_w)
-      CALL dbt_destroy(rtbse_env%t_3c_work_RI_AO__AO)
-      CALL dbt_destroy(rtbse_env%t_3c_work2_RI_AO__AO)
-      CALL dbt_destroy(rtbse_env%screened_dbt)
-      CALL dbt_destroy(rtbse_env%sigma_dbt)
-      CALL dbt_destroy(rtbse_env%greens_dbt)
+      ! CALL dbt_destroy(rtbse_env%t_3c_w)
+      ! CALL dbt_destroy(rtbse_env%t_3c_work_RI_AO__AO)
+      ! CALL dbt_destroy(rtbse_env%t_3c_work2_RI_AO__AO)
+      ! CALL dbt_destroy(rtbse_env%screened_dbt)
+      ! CALL dbt_destroy(rtbse_env%sigma_dbt)
+      ! CALL dbt_destroy(rtbse_env%greens_dbt)
       CALL dbcsr_release(rtbse_env%w_dbcsr)
+      DEALLOCATE (rtbse_env%int_3c_fm)
+      CALL cp_fm_release(rtbse_env%gamma_alpha)
+      CALL cp_fm_release(rtbse_env%gamma_beta)
+      DEALLOCATE (rtbse_env%gamma_alpha)
+      DEALLOCATE (rtbse_env%gamma_beta)
+      CALL cp_fm_release(rtbse_env%C_beta)
+      CALL cp_fm_release(rtbse_env%D_alpha)
+      DEALLOCATE (rtbse_env%C_beta)
+      DEALLOCATE (rtbse_env%D_alpha)
    END SUBROUTINE
 ! **************************************************************************************************
 !> \brief Multiplies real matrix by a complex matrix from the right

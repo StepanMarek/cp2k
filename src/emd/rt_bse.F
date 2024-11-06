@@ -470,7 +470,7 @@ CONTAINS
       END IF
       ! Add the Hartree to the screened_dbt tensor - now W = V + W^c
       CALL dbcsr_add(rtbse_env%w_dbcsr, rtbse_env%v_dbcsr, 1.0_dp, 1.0_dp)
-      CALL dbt_copy_matrix_to_tensor(rtbse_env%w_dbcsr, rtbse_env%screened_dbt)
+      ! CALL dbt_copy_matrix_to_tensor(rtbse_env%w_dbcsr, rtbse_env%screened_dbt)
       ! Calculate the original Hartree potential
       ! Uses rho_orig - same as rho for initial run but different for continued run
       DO i = 1, rtbse_env%n_spin
@@ -689,7 +689,7 @@ CONTAINS
 !> \param rho Real and imaginary parts ( + spin) of the density at current time
 ! **************************************************************************************************
    SUBROUTINE update_effective_ham(rtbse_env, rho)
-      TYPE(rtbse_env_type)                               :: rtbse_env
+      TYPE(rtbse_env_type), POINTER                      :: rtbse_env
       TYPE(cp_cfm_type), DIMENSION(:), POINTER           :: rho
       CHARACTER(len=*), PARAMETER                        :: routineN = "update_effective_ham"
       INTEGER                                            :: k, j, nspin, handle
@@ -950,7 +950,7 @@ CONTAINS
 !> \date 09.2024
 ! **************************************************************************************************
    SUBROUTINE get_sigma_complex(rtbse_env, sigma_cfm, prefactor_opt, greens_cfm)
-      TYPE(rtbse_env_type)                               :: rtbse_env
+      TYPE(rtbse_env_type), POINTER                      :: rtbse_env
       TYPE(cp_cfm_type)                                  :: sigma_cfm ! resulting self energy
       REAL(kind=dp), INTENT(IN), OPTIONAL                :: prefactor_opt
       TYPE(cp_cfm_type), INTENT(IN)                      :: greens_cfm ! matrix to contract with RI_W
@@ -983,7 +983,7 @@ CONTAINS
 !> \date 09.2024
 ! **************************************************************************************************
    SUBROUTINE get_sigma_real(rtbse_env, sigma_fm, prefactor_opt, greens_fm)
-      TYPE(rtbse_env_type)                               :: rtbse_env
+      TYPE(rtbse_env_type), POINTER                      :: rtbse_env
       TYPE(cp_fm_type)                                   :: sigma_fm ! resulting self energy
       REAL(kind=dp), INTENT(IN), OPTIONAL                :: prefactor_opt
       TYPE(cp_fm_type), INTENT(IN)                       :: greens_fm ! matrix to contract with RI_W
@@ -994,8 +994,9 @@ CONTAINS
 
       ! Carry out the sigma part twice
       ! Convert to dbcsr
-      CALL copy_fm_to_dbcsr(greens_fm, rtbse_env%rho_dbcsr)
-      CALL get_sigma(rtbse_env, sigma_fm, prefactor, rtbse_env%rho_dbcsr)
+      ! CALL copy_fm_to_dbcsr(greens_fm, rtbse_env%rho_dbcsr)
+      ! CALL get_sigma(rtbse_env, sigma_fm, prefactor, rtbse_env%rho_dbcsr)
+      CALL get_sigma_local(rtbse_env, sigma_fm, prefactor, greens_fm)
 
    END SUBROUTINE get_sigma_real
 ! **************************************************************************************************
@@ -1073,6 +1074,76 @@ CONTAINS
       CALL timestop(handle)
 
    END SUBROUTINE get_sigma_dbcsr
+! **************************************************************************************************
+!> \brief Calculates the self-energy by contraction of screened potential, using full matrices
+!> \note So far only for the screened exchange part
+!> \param rtbse_env Pointer to the rtbse_env structure
+!> \param greens_fm Pointer to the Green's function matrix, which is used as input data
+!> \param sigma_fm Pointer to the self-energy full matrix, which is overwritten by this routine
+!> \author Stepan Marek
+!> \date 10.2024
+! **************************************************************************************************
+   SUBROUTINE get_sigma_local(rtbse_env, sigma_fm, prefactor_opt, greens_fm)
+      TYPE(rtbse_env_type), POINTER                      :: rtbse_env
+      TYPE(cp_fm_type)                                   :: sigma_fm ! resulting self energy
+      REAL(kind=dp), INTENT(IN), OPTIONAL                :: prefactor_opt
+      TYPE(cp_fm_type)                                   :: greens_fm ! input Green's function/density matrix
+      CHARACTER(len=*), PARAMETER                        :: routineN = 'get_sigma'
+      REAL(kind=dp)                                      :: prefactor, trace_val
+      TYPE(cp_fm_type)                                   :: w_fm, for_trace
+      INTEGER                                            :: gamma_ncol, gamma_nrow, handle, &
+                                                            alpha, beta, row_index, col_index
+
+      prefactor = 1.0_dp
+      IF (PRESENT(prefactor_opt)) prefactor = prefactor_opt
+
+      CALL timeset(routineN, handle)
+      ! DEBUG : Copy just to be sure - also easier thread sharing
+      CALL cp_fm_create(w_fm, matrix_struct=rtbse_env%bs_env%fm_W_MIC_freq_zero%matrix_struct)
+      CALL copy_dbcsr_to_fm(rtbse_env%w_dbcsr, w_fm)
+
+      ! Get the dimension characteristics
+      CALL cp_fm_get_info(rtbse_env%gamma_alpha, nrow_local=gamma_nrow, ncol_local=gamma_ncol)
+
+      ! Setup the gamma matrix struct
+      CALL cp_fm_create(for_trace, matrix_struct=sigma_fm%matrix_struct)
+      ! TODO : Move to allocations/create_sigma_workspace
+      DO alpha=1, rtbse_env%n_ao
+         DO beta=1, rtbse_env%n_ao
+            ! Populate current gamma matrices
+            ! TODO : OMP parallelise
+            DO row_index=1, gamma_nrow
+               DO col_index=1, gamma_ncol
+                  rtbse_env%gamma_alpha%local_data(row_index, col_index) = rtbse_env%int_3c_fm(alpha, row_index, col_index)
+                  rtbse_env%gamma_beta%local_data(row_index, col_index) = rtbse_env%int_3c_fm(beta, row_index, col_index)
+               END DO
+            END DO
+            ! With Gamma matrices constructed, make C and D matrices
+            CALL parallel_gemm("N", "N", rtbse_env%n_ao, rtbse_env%n_RI, rtbse_env%n_ao, &
+                               prefactor, greens_fm, rtbse_env%gamma_beta, 0.0_dp, rtbse_env%C_beta)
+            CALL parallel_gemm("N", "N", rtbse_env%n_ao, rtbse_env%n_RI, rtbse_env%n_RI, &
+                               1.0_dp, rtbse_env%gamma_alpha, w_fm, 0.0_dp, rtbse_env%D_alpha)
+            ! Final matrix - need to determine explicitly in order to do custom trace
+            ! TODO : OMP parallelize the trace - need to reimplement?
+            CALL cp_fm_trace(rtbse_env%D_alpha, rtbse_env%C_beta, trace_val)
+            ! CALL parallel_gemm("N", "T", rtbse_env%n_ao, rtbse_env%n_ao, rtbse_env%n_RI, &
+            !                    1.0_dp, rtbse_env%C_beta, rtbse_env%D_alpha, 0.0_dp, for_trace)
+            ! trace_val = 0.0
+            ! DO mu=1,sigma_nrow
+            !    trace_val = trace_val + for_trace%local_data(mu, mu)
+            ! END DO
+            ! Set the value (only done if alpha, beta local)
+            CALL cp_fm_set_element(sigma_fm, alpha, beta, trace_val)
+         END DO
+      END DO
+
+      ! Free the struct and other matrices
+      CALL cp_fm_release(for_trace)
+      CALL cp_fm_release(w_fm)
+
+      CALL timestop(handle)
+
+   END SUBROUTINE get_sigma_local
 ! **************************************************************************************************
 !> \brief Creates the RI matrix and populates it with correct values
 !> \note Tensor contains Hartree elements in the auxiliary basis
