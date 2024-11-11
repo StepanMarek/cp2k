@@ -785,12 +785,27 @@ CONTAINS
                mu_end = MIN(bs_env%i_ao_end_from_atom(j), indices_ao_local(n_ao_local))
                Q_start = MAX(bs_env%i_RI_start_from_atom(i), indices_RI_local(1))
                Q_end = MIN(bs_env%i_RI_end_from_atom(i), indices_RI_local(n_RI_local))
-               DO mu=mu_start, mu_end
-                  mu_local = mu - bs_env%i_ao_start_from_atom(j) + 1
-                  mu_fm_local = mu - indices_ao_local(1) + 1
-                  DO Q=Q_start, Q_end
-                     Q_local = Q - bs_env%i_RI_start_from_atom(i) + 1
-                     Q_fm_local = Q - indices_RI_local(1) + 1
+               DO mu_local=1,bs_env%i_ao_end_from_atom(j) - bs_env%i_ao_start_from_atom(j) + 1
+                  ! Determine the correct index in the 3c array
+                  mu = mu_local + bs_env%i_ao_start_from_atom(j) - 1
+                  DO mu_fm_local=1,n_ao_local
+                     IF(mu == indices_ao_local(mu_fm_local)) EXIT
+                  END DO
+                  ! Cycle did not find the fm translation of mu - stored on a different
+                  IF(mu_fm_local == n_ao_local + 1) CYCLE
+                  ! Otherwise, continue 
+                  DO Q_local=1,bs_env%i_RI_end_from_atom(i) - bs_env%i_RI_start_from_atom(i) + 1
+                     Q = Q_local + bs_env%i_RI_start_from_atom(i) - 1
+                     ! Mapping cycle
+                     DO Q_fm_local=1,n_RI_local
+                        IF(Q == indices_RI_local(Q_fm_local)) EXIT
+                     END DO
+                     ! Did not find the fm translation of Q
+                     IF (Q_fm_local == n_RI_local + 1) CYCLE
+                     ! At this point, Q_fm_local and mu_fm_local are correct translations of Q_local and mu_local
+                     ! Which is guaranteed by global Q and mu equivalence
+                     ! Hence, can do the translation
+                     ! Final cycle goes over all alphas
                      DO alpha=bs_env%i_ao_start_from_atom(k), bs_env%i_ao_end_from_atom(k)
                         alpha_local = alpha - bs_env%i_ao_start_from_atom(k) + 1
                         rtbse_env%int_3c_fm(alpha, mu_fm_local, Q_fm_local) = helper_array(mu_local, alpha_local, Q_local)
@@ -801,16 +816,6 @@ CONTAINS
             END DO
          END DO
       END DO
-
-      ! PRINT *, "ind_RI_local", indices_RI_local, "ind_ao_local", indices_ao_local 
-      ! DO alpha=1,n_ao
-      !    DO mu=1,n_ao_local
-      !       DO Q=1, n_RI_local
-      !          PRINT *, "STORED", alpha, mu+indices_ao_local(1)-1, Q+indices_RI_local(1)-1,&
-      !             int_3c_fm_ld_d(alpha, mu, Q)
-      !       END DO
-      !    END DO
-      ! END DO
 
       ! Release the structure - it is a counter pointer - completly released once cp_fm_release are called
       CALL cp_fm_struct_release(gamma_struct)
