@@ -1088,11 +1088,12 @@ CONTAINS
       TYPE(cp_fm_type)                                   :: sigma_fm ! resulting self energy
       REAL(kind=dp), INTENT(IN), OPTIONAL                :: prefactor_opt
       TYPE(cp_fm_type)                                   :: greens_fm ! input Green's function/density matrix
-      CHARACTER(len=*), PARAMETER                        :: routineN = 'get_sigma'
+      CHARACTER(len=*), PARAMETER                        :: routineN = 'get_sigma_local'
       REAL(kind=dp)                                      :: prefactor, trace_val
       TYPE(cp_fm_type)                                   :: w_fm, for_trace
       INTEGER                                            :: gamma_ncol, gamma_nrow, handle, &
-                                                            alpha, beta, row_index, col_index
+                                                            alpha, beta, row_index, col_index, &
+                                                            handle_2, handle_3
 
       prefactor = 1.0_dp
       IF (PRESENT(prefactor_opt)) prefactor = prefactor_opt
@@ -1112,17 +1113,21 @@ CONTAINS
          DO beta=1, rtbse_env%n_ao
             ! Populate current gamma matrices
             ! TODO : OMP parallelise
+            CALL timeset("get_sigma_local%copy", handle_2)
             DO row_index=1, gamma_nrow
                DO col_index=1, gamma_ncol
                   rtbse_env%gamma_alpha%local_data(row_index, col_index) = rtbse_env%int_3c_fm(alpha, row_index, col_index)
                   rtbse_env%gamma_beta%local_data(row_index, col_index) = rtbse_env%int_3c_fm(beta, row_index, col_index)
                END DO
             END DO
+            CALL timestop(handle_2)
+            CALL timeset("get_sigma_local%gemm", handle_3)
             ! With Gamma matrices constructed, make C and D matrices
             CALL parallel_gemm("N", "N", rtbse_env%n_ao, rtbse_env%n_RI, rtbse_env%n_ao, &
                                prefactor, greens_fm, rtbse_env%gamma_beta, 0.0_dp, rtbse_env%C_beta)
             CALL parallel_gemm("N", "N", rtbse_env%n_ao, rtbse_env%n_RI, rtbse_env%n_RI, &
                                1.0_dp, rtbse_env%gamma_alpha, w_fm, 0.0_dp, rtbse_env%D_alpha)
+            CALL timestop(handle_3)
             ! Final matrix - need to determine explicitly in order to do custom trace
             ! TODO : OMP parallelize the trace - need to reimplement?
             CALL cp_fm_trace(rtbse_env%D_alpha, rtbse_env%C_beta, trace_val)
